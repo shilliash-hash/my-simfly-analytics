@@ -11,9 +11,26 @@ export type RadarPilot = {
   anchor: string | null;
 };
 
+// The result is identical for every viewer, so one computation per minute per
+// isolate is shared by all open Radar tabs (each tab polls every 60 s, and the
+// parked-pilot lookup is one simfly_flights query per present pilot).
+const RADAR_PILOTS_TTL_MS = 60_000;
+let radarPilotsCache: { at: number; value: Promise<{ pilots: RadarPilot[] }> } | null = null;
+
 /** Public: Hub pilots active today (since 00:00 UTC) with live route or last parked airport. */
 export const getRadarActivePilots = createServerFn({ method: "GET" }).handler(
   async (): Promise<{ pilots: RadarPilot[] }> => {
+    const now = Date.now();
+    if (radarPilotsCache && now - radarPilotsCache.at < RADAR_PILOTS_TTL_MS) {
+      return radarPilotsCache.value;
+    }
+    const value = computeRadarActivePilots();
+    radarPilotsCache = { at: now, value };
+    return value;
+  },
+);
+
+async function computeRadarActivePilots(): Promise<{ pilots: RadarPilot[] }> {
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const now = new Date();
@@ -85,5 +102,4 @@ export const getRadarActivePilots = createServerFn({ method: "GET" }).handler(
       console.warn("[radar-pilots] failed", err instanceof Error ? err.message : err);
       return { pilots: [] };
     }
-  },
-);
+}
