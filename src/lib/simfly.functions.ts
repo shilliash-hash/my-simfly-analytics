@@ -56,12 +56,32 @@ const AIRCRAFT_BACKFILL_BATCH_SIZE = 2;
 // and the 20k-row DB read entirely. Self-evicts when the isolate recycles.
 const HEAVY_CACHE_TTL_MS = 300_000;
 const LIVE_FEED_TTL_MS = 10_000;
-const heavyCache = new Map<string, { at: number; value: unknown }>();
+// Whole-payload memo: Overview fires getSimflyPayload + getIncomeSummary(7d)
+// + getIncomeSummary(30d) at the same moment, and portfolio / efficiency /
+// licence / utilisation call getSimflyPayload again server-side. One build
+// per pilot per minute serves all of them.
+const PAYLOAD_TTL_MS = 60_000;
+const HEAVY_CACHE_MAX_ENTRIES = 200;
+// Stores the PROMISE, not the value: concurrent callers for the same key
+// share one in-flight request instead of each hitting Supabase.
+const heavyCache = new Map<string, { at: number; value: Promise<unknown> }>();
 async function memo<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
+  const now = Date.now();
   const hit = heavyCache.get(key);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.value as T;
-  const value = await fn();
-  heavyCache.set(key, { at: Date.now(), value });
+  if (hit && now - hit.at < ttlMs) return hit.value as Promise<T>;
+  const value = fn();
+  heavyCache.delete(key);
+  heavyCache.set(key, { at: now, value });
+  // Failed calls must not be cached.
+  value.catch(() => {
+    if (heavyCache.get(key)?.value === value) heavyCache.delete(key);
+  });
+  // Bound memory: Map keeps insertion order, so the first key is the oldest.
+  while (heavyCache.size > HEAVY_CACHE_MAX_ENTRIES) {
+    const oldest = heavyCache.keys().next().value;
+    if (oldest === undefined) break;
+    heavyCache.delete(oldest);
+  }
   return value;
 }
 
@@ -1061,6 +1081,14 @@ export const getSimflyPayload = createServerFn({ method: "GET" })
   .inputValidator((d?: { username?: string; nonce?: string }) => d ?? {})
   .handler(async ({ data }): Promise<SimflyPayload> => {
     const { username, nonce } = await resolveIdentity(data);
+    const key = `payload:${username}`;
+    const payload = await memo(key, PAYLOAD_TTL_MS, () => buildSimflyPayload(username, nonce));
+    // A mock fallback (SimFly unreachable) must not be served for a minute.
+    if (payload._source === "mock") heavyCache.delete(key);
+    return payload;
+  });
+
+async function buildSimflyPayload(username: string, nonce: string): Promise<SimflyPayload> {
         // Presence telemetry: records that this pilot's dashboard was loaded.
     // Best effort, never blocks or fails the payload.
     void (async () => {
@@ -1086,15 +1114,18 @@ export const getSimflyPayload = createServerFn({ method: "GET" })
     // Page 1 of the live logbook is always merged on top so brand-new flights
     // appear immediately, and is upserted into the cache for the next visit.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { rowToRawFlight } = await import("./backfill.functions");
+    const { rowToRawFlight, FLIGHT_LITE_COLUMNS } = await import("./backfill.functions");
 
     const cachedRows = await memo(
       `db-flights:${username}`,
       HEAVY_CACHE_TTL_MS,
       async () => {
+        // Never select("*") here: the `raw` JSONB column holds the full SimFly
+        // flight object and is most of each row's size; rowToRawFlight needs
+        // only these columns.
         const { data } = await supabaseAdmin
           .from("simfly_flights")
-          .select("*")
+          .select(FLIGHT_LITE_COLUMNS)
           .eq("username", username)
           .order("mission_start_ts", { ascending: false })
           .limit(2000);
@@ -1148,7 +1179,7 @@ export const getSimflyPayload = createServerFn({ method: "GET" })
         async () => {
           const { data } = await supabaseAdmin
             .from("simfly_flights")
-            .select("*")
+            .select(FLIGHT_LITE_COLUMNS)
             .or(
               `departure_icao.in.(${ownedIcaos.join(",")}),destination_icao.in.(${ownedIcaos.join(",")})`,
             )
@@ -1519,7 +1550,7 @@ export const getSimflyPayload = createServerFn({ method: "GET" })
       _source: "live",
       _fetchedAt: new Date().toISOString(),
     };
-  });
+}
 
 // ---------------------------------------------------------------------------
 // Revenue attribution consistency check
