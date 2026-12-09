@@ -28,12 +28,17 @@ export function HubSupportCard({ username, hubTraffic = [] }: { username?: strin
   const supportPayload = username ? { username } : payload;
 
   const { data } = useQuery({
-    // Dynamiczny klucz cache reagujący na ruch sieciowy
-    queryKey: ["hub-support", username ?? keyTag, hubTraffic],
+    // hubTraffic is NOT part of the key: it is only used for local counting
+    // below, and putting it in the key refetched the status every time the
+    // traffic list changed. Support status changes at most a few times per
+    // week; Overview already invalidates ["hub-support", keyTag] every 30 min.
+    queryKey: ["hub-support", username ?? keyTag],
     queryFn: () => fn(supportPayload ? { data: supportPayload } : undefined),
-    staleTime: 10_000,
-    refetchInterval: 30_000,
-    refetchOnWindowFocus: true,
+    // Re-check every 30 min (48 requests/day per open tab) so a pilot who
+    // qualifies mid-session sees the advanced tabs unlock without a reload.
+    staleTime: 30 * 60_000,
+    refetchInterval: 30 * 60_000,
+    refetchOnWindowFocus: false,
   });
 
   if (!data) return null;
