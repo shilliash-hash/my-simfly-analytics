@@ -419,8 +419,18 @@ export function flightToRow(
   };
 }
 
+/**
+ * Columns needed by rowToRawFlight. Use this instead of select("*"): the
+ * `raw` JSONB column (full SimFly flight object) is the bulk of every row and
+ * all of its useful fields are already stored as typed columns.
+ */
+export const FLIGHT_LITE_COLUMNS =
+  "flight_id,aircraft,aircraft_icao,aircraft_id,aircraft_tail_number,departure_icao,destination_icao,mission_start_ts,landing_rate,total_distance,flight_time,total_reward,pax,xp,licence,licence_rank,licence_rank_name,origin_name,destination_name";
+
 export function rowToRawFlight(r: Record<string, unknown>): RawFlightLite {
   const raw = (r.raw ?? {}) as Partial<RawFlightLite>;
+  const depIcao = (r.departure_icao as string) ?? raw.departure_icao ?? "";
+  const destIcao = (r.destination_icao as string) ?? raw.destination_icao ?? "";
   return {
     id: (r.flight_id as string) ?? raw.id ?? "",
     aircraft: (r.aircraft as string) ?? raw.aircraft ?? "",
@@ -439,8 +449,17 @@ export function rowToRawFlight(r: Record<string, unknown>): RawFlightLite {
     licence: (r.licence as string) ?? raw.licence,
     licence_rank: (r.licence_rank as number) ?? raw.licence_rank,
     licence_rankName: (r.licence_rank_name as string) ?? raw.licence_rankName,
-    origin: raw.origin,
-    destination: raw.destination,
+    // Without `raw`, rebuild { name, icao } from the typed columns.
+    origin:
+      raw.origin ??
+      (r.origin_name != null || depIcao
+        ? { name: (r.origin_name as string) ?? "", icao: depIcao }
+        : undefined),
+    destination:
+      raw.destination ??
+      (r.destination_name != null || destIcao
+        ? { name: (r.destination_name as string) ?? "", icao: destIcao }
+        : undefined),
   };
 }
 
@@ -468,7 +487,7 @@ export const getFlightsForUser = createServerFn({ method: "GET" })
     // Cap defensively. Most pilots have far fewer than this.
     const { data: rows } = await supabaseAdmin
       .from("simfly_flights")
-      .select("*")
+      .select(FLIGHT_LITE_COLUMNS)
       .eq("username", username)
       .order("mission_start_ts", { ascending: false })
       .limit(50000);
